@@ -16,7 +16,7 @@ from src.observability.logger import get_logger
 logger = get_logger(__name__)
 
 # Default max parallel workers for LLM calls
-DEFAULT_MAX_WORKERS = 5
+DEFAULT_MAX_WORKERS = 3
 
 
 class MetadataEnricher(BaseTransform):

@@ -61,16 +61,25 @@ class DeepSeekLLM(BaseLLM):
         self.default_temperature = settings.llm.temperature
         self.default_max_tokens = settings.llm.max_tokens
         
-        # API key: explicit > env var
-        self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY")
+        # API key: explicit > settings > env var
+        self.api_key = (
+            api_key
+            or getattr(settings.llm, 'api_key', None)
+            or os.environ.get("DEEPSEEK_API_KEY")
+        )
         if not self.api_key:
             raise ValueError(
-                "DeepSeek API key not provided. Set DEEPSEEK_API_KEY environment variable "
-                "or pass api_key parameter."
+                "DeepSeek API key not provided. Set in settings.yaml (llm.api_key), "
+                "DEEPSEEK_API_KEY environment variable, or pass api_key parameter."
             )
         
-        # Base URL: explicit > default
-        self.base_url = base_url or self.DEFAULT_BASE_URL
+        # Base URL: explicit > settings > env var > default
+        self.base_url = (
+            base_url
+            or getattr(settings.llm, 'base_url', None)
+            or os.environ.get("DEEPSEEK_BASE_URL")
+            or self.DEFAULT_BASE_URL
+        )
         
         # Store any additional kwargs for future use
         self._extra_config = kwargs
@@ -136,6 +145,10 @@ class DeepSeekLLM(BaseLLM):
                 f"[DeepSeek] API call failed: {type(e).__name__}: {e}"
             ) from e
     
+    # Retry configuration
+    MAX_RETRIES = 2
+    RETRY_DELAY_SECONDS = 1.0
+
     def _call_api(
         self,
         messages: List[Dict[str, str]],
@@ -143,24 +156,25 @@ class DeepSeekLLM(BaseLLM):
         temperature: float,
         max_tokens: int,
     ) -> Dict[str, Any]:
-        """Make the actual API call to DeepSeek.
-        
+        """Make the actual API call to DeepSeek with retry logic.
+
         This method is separated to allow easy mocking in tests.
-        
+
         Args:
             messages: Messages in API format.
             model: Model identifier.
             temperature: Generation temperature.
             max_tokens: Maximum tokens to generate.
-        
+
         Returns:
             Raw API response as dictionary.
-        
+
         Raises:
-            DeepSeekLLMError: If the API call fails.
+            DeepSeekLLMError: If the API call fails after all retries.
         """
+        import time
         import httpx
-        
+
         url = f"{self.base_url.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -172,26 +186,41 @@ class DeepSeekLLM(BaseLLM):
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        
-        try:
-            with httpx.Client(timeout=60.0) as client:
-                response = client.post(url, json=payload, headers=headers)
-                
-                if response.status_code != 200:
+
+        last_error = None
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            try:
+                # Create a fresh client per attempt to avoid connection pool issues
+                with httpx.Client(timeout=15.0) as client:
+                    response = client.post(url, json=payload, headers=headers)
+
+                    if response.status_code == 200:
+                        return response.json()
+
                     error_detail = self._parse_error_response(response)
-                    raise DeepSeekLLMError(
+
+                    # Don't retry on 4xx errors (client errors) except 429 (rate limit)
+                    if 400 <= response.status_code < 500 and response.status_code != 429:
+                        raise DeepSeekLLMError(
+                            f"[DeepSeek] API error (HTTP {response.status_code}): {error_detail}"
+                        )
+
+                    last_error = DeepSeekLLMError(
                         f"[DeepSeek] API error (HTTP {response.status_code}): {error_detail}"
                     )
-                
-                return response.json()
-        except httpx.TimeoutException as e:
-            raise DeepSeekLLMError(
-                f"[DeepSeek] Request timed out after 60 seconds"
-            ) from e
-        except httpx.RequestError as e:
-            raise DeepSeekLLMError(
-                f"[DeepSeek] Connection failed: {type(e).__name__}: {e}"
-            ) from e
+
+            except (httpx.TimeoutException, httpx.RequestError) as e:
+                last_error = DeepSeekLLMError(
+                    f"[DeepSeek] Connection failed (attempt {attempt}/{self.MAX_RETRIES}): {type(e).__name__}: {e}"
+                )
+            except DeepSeekLLMError:
+                raise  # Don't retry client errors
+
+            # Wait before retry (shorter backoff)
+            if attempt < self.MAX_RETRIES:
+                time.sleep(self.RETRY_DELAY_SECONDS)
+
+        raise last_error
     
     def _parse_error_response(self, response: Any) -> str:
         """Parse error details from API response.

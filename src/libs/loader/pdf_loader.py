@@ -61,20 +61,30 @@ class PdfLoader(BaseLoader):
         image_storage_dir: str | Path = "data/images"
     ):
         """Initialize PDF Loader.
-        
+
         Args:
             extract_images: Whether to extract images from PDFs.
             image_storage_dir: Base directory for storing extracted images.
         """
-        if not MARKITDOWN_AVAILABLE:
-            raise ImportError(
-                "MarkItDown is required for PdfLoader. "
-                "Install with: pip install markitdown"
-            )
-        
         self.extract_images = extract_images
         self.image_storage_dir = Path(image_storage_dir)
-        self._markitdown = MarkItDown()
+
+        # Lazy-initialize MarkItDown with graceful fallback to pdfminer
+        self._markitdown = None
+        self._markitdown_available = False
+        if MARKITDOWN_AVAILABLE:
+            try:
+                self._markitdown = MarkItDown()
+                self._markitdown_available = True
+                logger.info("  MarkItDown PDF converter initialized")
+            except Exception as e:
+                logger.warning(
+                    f"  MarkItDown initialization failed (ONNX/memory: {e}). "
+                    f"Falling back to pdfminer for text extraction."
+                )
+
+        if not self._markitdown_available:
+            logger.info("  Using pdfminer fallback for PDF text extraction")
     
     def load(self, file_path: str | Path) -> Document:
         """Load and parse a PDF file.
@@ -99,13 +109,18 @@ class PdfLoader(BaseLoader):
         doc_hash = self._compute_file_hash(path)
         doc_id = f"doc_{doc_hash[:16]}"
         
-        # Parse PDF with MarkItDown
-        try:
-            result = self._markitdown.convert(str(path))
-            text_content = result.text_content if hasattr(result, 'text_content') else str(result)
-        except Exception as e:
-            logger.error(f"Failed to parse PDF {path}: {e}")
-            raise RuntimeError(f"PDF parsing failed: {e}") from e
+        # Parse PDF with MarkItDown (or pdfminer fallback)
+        if self._markitdown_available:
+            try:
+                result = self._markitdown.convert(str(path))
+                text_content = result.text_content if hasattr(result, 'text_content') else str(result)
+            except Exception as e:
+                logger.error(f"Failed to parse PDF {path}: {e}")
+                raise RuntimeError(f"PDF parsing failed: {e}") from e
+        else:
+            text_content = self._extract_text_with_pdfminer(path)
+            if not text_content:
+                raise RuntimeError(f"PDF text extraction failed: no text content from {path}")
         
         # Initialize metadata
         metadata: Dict[str, Any] = {
@@ -138,6 +153,22 @@ class PdfLoader(BaseLoader):
             metadata=metadata
         )
     
+    def _extract_text_with_pdfminer(self, file_path: Path) -> str:
+        """Extract text from PDF using pdfminer.six (no ONNX dependency).
+
+        This is a lightweight fallback when MarkItDown/Magika cannot
+        initialize due to memory constraints on the host machine.
+
+        Args:
+            file_path: Path to the PDF file.
+
+        Returns:
+            Extracted text content as a single string.
+        """
+        from pdfminer.high_level import extract_text
+        logger.info(f"  Extracting text with pdfminer.six from {file_path.name}")
+        return extract_text(str(file_path))
+
     def _compute_file_hash(self, file_path: Path) -> str:
         """Compute SHA256 hash of file content.
         
